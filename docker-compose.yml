@@ -1,0 +1,13 @@
+services:
+  vllm-router:
+    build: .
+    volumes:
+      - ./examples/router.yml:/etc/vllm/router.yml:ro
+    ports:
+      - "8180:8080"
+      - "29100:29000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3

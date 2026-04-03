@@ -1,0 +1,338 @@
+name: Build and Push vllm-router Image
+
+on:
+  schedule:
+    # Every Monday at 06:00 UTC
+    - cron: "0 6 * * 1"
+
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "Force a specific upstream vllm-router tag (e.g. v0.8.1 or nightly-20260330-abc1234)"
+        required: false
+        default: ""
+
+  push:
+    branches: [main]
+    paths:
+      - "Dockerfile"
+      - "entrypoint.sh"
+      - ".github/workflows/**"
+
+env:
+  IMAGE_NAME: ghcr.io/mazyod/vllm-router-image
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Job 1: Determine which upstream tag to build (and whether to build at all)
+  # ---------------------------------------------------------------------------
+  check-upstream:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      upstream_tag: ${{ steps.resolve.outputs.upstream_tag }}
+      should_build: ${{ steps.resolve.outputs.should_build }}
+    steps:
+      - name: Resolve upstream tag
+        id: resolve
+        run: |
+          set -euo pipefail
+
+          TRIGGER="${{ github.event_name }}"
+          INPUT_TAG="${{ github.event.inputs.upstream_tag }}"
+
+          echo "::group::Trigger info"
+          echo "Trigger type: $TRIGGER"
+          echo "Input tag:    ${INPUT_TAG:-<none>}"
+          echo "::endgroup::"
+
+          # -----------------------------------------------------------------
+          # 1. Determine the upstream tag to use
+          # -----------------------------------------------------------------
+          if [[ "$TRIGGER" == "workflow_dispatch" && -n "$INPUT_TAG" ]]; then
+            echo "Using manually supplied tag: $INPUT_TAG"
+            UPSTREAM_TAG="$INPUT_TAG"
+          else
+            echo "::group::Querying Docker Hub for vllm/vllm-router tags"
+            TAGS_JSON=$(curl -sf "https://hub.docker.com/v2/repositories/vllm/vllm-router/tags?page_size=100&ordering=last_updated")
+            echo "$TAGS_JSON" | jq -r '.results[].name' | head -20
+            echo "::endgroup::"
+
+            # Try to find the latest versioned (semver-ish) tag: v0.8.1, 0.8.1, etc.
+            VERSIONED_TAG=$(echo "$TAGS_JSON" | jq -r '
+              [ .results[].name
+                | select(test("^v?[0-9]+\\.[0-9]+"))
+              ] | first // empty
+            ')
+
+            if [[ -n "$VERSIONED_TAG" ]]; then
+              echo "Found latest versioned tag: $VERSIONED_TAG"
+              UPSTREAM_TAG="$VERSIONED_TAG"
+            else
+              # Fall back to the most recent nightly tag (with date stamp)
+              NIGHTLY_TAG=$(echo "$TAGS_JSON" | jq -r '
+                [ .results[].name
+                  | select(test("^nightly-[0-9]{8}"))
+                ] | first // empty
+              ')
+
+              if [[ -n "$NIGHTLY_TAG" ]]; then
+                echo "No versioned tags found. Using latest nightly: $NIGHTLY_TAG"
+                UPSTREAM_TAG="$NIGHTLY_TAG"
+              else
+                echo "::error::No suitable upstream tags found (neither versioned nor nightly with date stamp)"
+                exit 1
+              fi
+            fi
+          fi
+
+          echo "Resolved upstream tag: $UPSTREAM_TAG"
+
+          # -----------------------------------------------------------------
+          # 2. Decide whether we actually need to build
+          # -----------------------------------------------------------------
+          if [[ "$TRIGGER" == "push" ]]; then
+            echo "Push to main detected — always build."
+            SHOULD_BUILD="true"
+          elif [[ "$TRIGGER" == "workflow_dispatch" && -n "$INPUT_TAG" ]]; then
+            echo "Manual dispatch with explicit tag — always build."
+            SHOULD_BUILD="true"
+          else
+            # Scheduled run (or manual without explicit tag): skip if we already
+            # published this tag to ghcr.io.
+            echo "::group::Checking if ghcr.io image already exists for tag $UPSTREAM_TAG"
+
+            # Fetch an anonymous pull token for the public package
+            TOKEN=$(curl -sf "https://ghcr.io/token?scope=repository:mazyod/vllm-router-image:pull" | jq -r '.token')
+            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+              -H "Authorization: Bearer $TOKEN" \
+              -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json" \
+              "https://ghcr.io/v2/mazyod/vllm-router-image/manifests/$UPSTREAM_TAG")
+
+            echo "Registry response code: $HTTP_CODE"
+            echo "::endgroup::"
+
+            if [[ "$HTTP_CODE" == "200" ]]; then
+              echo "Image tag $UPSTREAM_TAG already exists in ghcr.io — skipping build."
+              SHOULD_BUILD="false"
+            else
+              echo "Image tag $UPSTREAM_TAG not found in ghcr.io — will build."
+              SHOULD_BUILD="true"
+            fi
+          fi
+
+          echo "upstream_tag=$UPSTREAM_TAG" >> "$GITHUB_OUTPUT"
+          echo "should_build=$SHOULD_BUILD" >> "$GITHUB_OUTPUT"
+
+          echo ""
+          echo "========================================"
+          echo "  Upstream tag : $UPSTREAM_TAG"
+          echo "  Should build : $SHOULD_BUILD"
+          echo "========================================"
+
+  # ---------------------------------------------------------------------------
+  # Job 2: Build and push the multi-platform image
+  # ---------------------------------------------------------------------------
+  build-and-push:
+    needs: check-upstream
+    if: needs.check-upstream.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            UPSTREAM_TAG=${{ needs.check-upstream.outputs.upstream_tag }}
+          tags: |
+            ${{ env.IMAGE_NAME }}:${{ needs.check-upstream.outputs.upstream_tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Summary
+        run: |
+          echo "### Build Complete" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Upstream tag:** \`${{ needs.check-upstream.outputs.upstream_tag }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Image:** \`${{ env.IMAGE_NAME }}:${{ needs.check-upstream.outputs.upstream_tag }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Digest:** \`${{ steps.build.outputs.digest }}\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # Job 3: Smoke test the built image
+  # ---------------------------------------------------------------------------
+  test:
+    needs: [check-upstream, build-and-push]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Log in to ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull the built image
+        run: |
+          IMAGE="${{ env.IMAGE_NAME }}:${{ needs.check-upstream.outputs.upstream_tag }}"
+          echo "Pulling $IMAGE ..."
+          docker pull "$IMAGE"
+
+      - name: Create test config
+        run: |
+          mkdir -p /tmp/test-config
+          cat > /tmp/test-config/router.yml << 'YAML'
+          routing_logic: roundrobin
+          host: "0.0.0.0"
+          port: 8080
+          backend: openai
+          static_models:
+            test-model:
+              static_model_type: chat
+              static_backends:
+                - http://localhost:9999
+          YAML
+
+          echo "Test config:"
+          cat /tmp/test-config/router.yml
+
+      - name: Start router container
+        run: |
+          IMAGE="${{ env.IMAGE_NAME }}:${{ needs.check-upstream.outputs.upstream_tag }}"
+          echo "Starting container from $IMAGE ..."
+          docker run -d \
+            --name vllm-router-test \
+            -p 8080:8080 \
+            -v /tmp/test-config/router.yml:/etc/vllm/router.yml:ro \
+            "$IMAGE"
+
+          echo "Waiting for the router process to start ..."
+          sleep 5
+
+          echo "::group::Container logs"
+          docker logs vllm-router-test
+          echo "::endgroup::"
+
+      - name: Smoke test /health endpoint
+        run: |
+          echo "Checking /health endpoint ..."
+
+          # The router should start and bind to 8080 even if workers are unreachable.
+          # We retry a few times to give it a moment to start up.
+          MAX_RETRIES=10
+          RETRY_DELAY=3
+          for i in $(seq 1 $MAX_RETRIES); do
+            HTTP_CODE=$(curl -s -o /tmp/health-response -w "%{http_code}" http://localhost:8080/health || true)
+            echo "Attempt $i/$MAX_RETRIES: HTTP $HTTP_CODE"
+
+            if [[ "$HTTP_CODE" =~ ^[2345][0-9][0-9]$ ]]; then
+              echo "Router is responding (HTTP $HTTP_CODE). Smoke test passed."
+              echo "Response body:"
+              cat /tmp/health-response || true
+              echo ""
+              break
+            fi
+
+            if [[ "$i" -eq "$MAX_RETRIES" ]]; then
+              echo "::error::Router did not respond after $MAX_RETRIES attempts."
+              echo "::group::Container logs"
+              docker logs vllm-router-test
+              echo "::endgroup::"
+              exit 1
+            fi
+
+            sleep "$RETRY_DELAY"
+          done
+
+      - name: Verify entrypoint parsed config
+        run: |
+          echo "Checking container logs for config parsing ..."
+
+          LOGS=$(docker logs vllm-router-test 2>&1)
+
+          if echo "$LOGS" | grep -q "\[entrypoint\] Loading config from"; then
+            echo "Entrypoint correctly parsed the config file."
+          else
+            echo "::error::Entrypoint did not log config loading. Logs:"
+            echo "$LOGS"
+            exit 1
+          fi
+
+          if echo "$LOGS" | grep -q "exec vllm-router"; then
+            echo "Entrypoint correctly built and exec'd the vllm-router command."
+          else
+            echo "::error::Entrypoint did not log the exec command. Logs:"
+            echo "$LOGS"
+            exit 1
+          fi
+
+      - name: Cleanup
+        if: always()
+        run: |
+          docker rm -f vllm-router-test 2>/dev/null || true
+
+  # ---------------------------------------------------------------------------
+  # Job 4: Tag as :latest only after tests pass
+  # ---------------------------------------------------------------------------
+  tag-latest:
+    needs: [check-upstream, build-and-push, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag image as latest
+        run: |
+          SOURCE="${{ env.IMAGE_NAME }}:${{ needs.check-upstream.outputs.upstream_tag }}"
+          TARGET="${{ env.IMAGE_NAME }}:latest"
+
+          echo "Tagging $SOURCE as $TARGET ..."
+
+          # Use buildx imagetools to create the :latest tag pointing to the
+          # same multi-platform manifest — no need to pull/push layers again.
+          docker buildx imagetools create --tag "$TARGET" "$SOURCE"
+
+          echo "Done. $TARGET now points to the same digest as $SOURCE."
+
+      - name: Summary
+        run: |
+          echo "### Release Complete" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Upstream tag:** \`${{ needs.check-upstream.outputs.upstream_tag }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Versioned image:** \`${{ env.IMAGE_NAME }}:${{ needs.check-upstream.outputs.upstream_tag }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Latest image:** \`${{ env.IMAGE_NAME }}:latest\`" >> "$GITHUB_STEP_SUMMARY"

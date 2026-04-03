@@ -1,0 +1,7 @@
+routing_logic: roundrobin
+backend: openai
+static_models:
+  google/gemma-3-4b:
+    static_model_type: chat
+    static_backends:
+    - http://host.docker.internal:1234
