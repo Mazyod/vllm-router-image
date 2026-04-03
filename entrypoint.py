@@ -55,16 +55,16 @@ def build_args(cfg: dict) -> list[str]:
 
 def main():
     if not CONFIG_PATH.is_file():
-        print(f"[entrypoint] No config at {CONFIG_PATH} -- forwarding raw args to vllm-router")
+        print(f"[entrypoint] No config at {CONFIG_PATH} -- forwarding raw args to vllm-router", flush=True)
         os.execvp("vllm-router", ["vllm-router", *sys.argv[1:]])
 
     import yaml
 
-    print(f"[entrypoint] Loading config from {CONFIG_PATH}")
+    print(f"[entrypoint] Loading config from {CONFIG_PATH}", flush=True)
     cfg = yaml.safe_load(CONFIG_PATH.read_text()) or {}
 
     args = build_args(cfg)
-    print(f"[entrypoint] exec vllm-router {' '.join(args)}")
+    print(f"[entrypoint] exec vllm-router {' '.join(args)}", flush=True)
     os.execvp("vllm-router", ["vllm-router", *args])
 
 
