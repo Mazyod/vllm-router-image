@@ -16,7 +16,7 @@ on:
     branches: [main]
     paths:
       - "Dockerfile"
-      - "entrypoint.sh"
+      - "entrypoint.py"
       - ".github/workflows/**"
 
 env:

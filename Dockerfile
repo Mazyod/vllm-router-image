@@ -1,12 +1,8 @@
 ARG UPSTREAM_TAG=nightly
 FROM vllm/vllm-router:${UPSTREAM_TAG}
 
-# Install yq (mikefarah/yq) – multi-arch via TARGETARCH build arg
-ARG TARGETARCH
-ADD https://github.com/mikefarah/yq/releases/latest/download/yq_linux_${TARGETARCH} /usr/local/bin/yq
-RUN chmod +x /usr/local/bin/yq
+RUN pip install --no-cache-dir pyyaml
 
-COPY entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
+COPY entrypoint.py /entrypoint.py
 
-ENTRYPOINT ["/entrypoint.sh"]
+ENTRYPOINT ["python3", "/entrypoint.py"]
