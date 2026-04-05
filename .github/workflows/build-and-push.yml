@@ -176,10 +176,11 @@ jobs:
       - name: Extract upstream router version
         id: version
         run: |
-          # Pull the single-platform image to extract the router version
+          # Bypass entrypoint to call the binary directly
           ROUTER_VERSION=$(docker run --rm --platform linux/amd64 \
+            --entrypoint vllm-router \
             "${{ env.IMAGE_NAME }}:${{ needs.check-upstream.outputs.upstream_tag }}" \
-            vllm-router --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+            --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
 
           if [[ -n "$ROUTER_VERSION" ]]; then
             echo "Detected router version: $ROUTER_VERSION"
