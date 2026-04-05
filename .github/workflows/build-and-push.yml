@@ -144,6 +144,7 @@ jobs:
       packages: write
     outputs:
       image_digest: ${{ steps.build.outputs.digest }}
+      router_version: ${{ steps.version.outputs.router_version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -172,12 +173,41 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Extract upstream router version
+        id: version
+        run: |
+          # Pull the single-platform image to extract the router version
+          ROUTER_VERSION=$(docker run --rm --platform linux/amd64 \
+            "${{ env.IMAGE_NAME }}:${{ needs.check-upstream.outputs.upstream_tag }}" \
+            vllm-router --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+
+          if [[ -n "$ROUTER_VERSION" ]]; then
+            echo "Detected router version: $ROUTER_VERSION"
+          else
+            echo "Could not detect router version, skipping version tag"
+          fi
+
+          echo "router_version=$ROUTER_VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Tag with version
+        if: steps.version.outputs.router_version != ''
+        run: |
+          VERSION="${{ steps.version.outputs.router_version }}"
+          docker buildx imagetools create \
+            --tag "${{ env.IMAGE_NAME }}:v${VERSION}" \
+            "${{ env.IMAGE_NAME }}:${{ needs.check-upstream.outputs.upstream_tag }}"
+          echo "Tagged as v${VERSION}"
+
       - name: Summary
         run: |
           echo "### Build Complete" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Upstream tag:** \`${{ needs.check-upstream.outputs.upstream_tag }}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Image:** \`${{ env.IMAGE_NAME }}:${{ needs.check-upstream.outputs.upstream_tag }}\`" >> "$GITHUB_STEP_SUMMARY"
+          ROUTER_VERSION="${{ steps.version.outputs.router_version }}"
+          if [[ -n "$ROUTER_VERSION" ]]; then
+            echo "- **Version tag:** \`${{ env.IMAGE_NAME }}:v${ROUTER_VERSION}\`" >> "$GITHUB_STEP_SUMMARY"
+          fi
           echo "- **Digest:** \`${{ steps.build.outputs.digest }}\`" >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------
@@ -334,5 +364,8 @@ jobs:
           echo "### Release Complete" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Upstream tag:** \`${{ needs.check-upstream.outputs.upstream_tag }}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Versioned image:** \`${{ env.IMAGE_NAME }}:${{ needs.check-upstream.outputs.upstream_tag }}\`" >> "$GITHUB_STEP_SUMMARY"
+          ROUTER_VERSION="${{ needs.build-and-push.outputs.router_version }}"
+          if [[ -n "$ROUTER_VERSION" ]]; then
+            echo "- **Version tag:** \`${{ env.IMAGE_NAME }}:v${ROUTER_VERSION}\`" >> "$GITHUB_STEP_SUMMARY"
+          fi
           echo "- **Latest image:** \`${{ env.IMAGE_NAME }}:latest\`" >> "$GITHUB_STEP_SUMMARY"
